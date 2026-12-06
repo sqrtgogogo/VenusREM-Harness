@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from typing import Iterable, Optional
 
+from vrh.env import argv_requests_no_cuda, hide_cuda_devices
+
 _LAZY_EXPORTS = {
     "_crystal_plddt_skip_paths",
     "_is_single_protein",
@@ -79,11 +81,15 @@ def main(argv: Optional[Iterable[str]] = None):
         sys.stderr.write("vrh demo ...\n")
         sys.stderr.flush()
         argv = build_demo_argv(argv[1:])
+        if argv_requests_no_cuda(argv):
+            hide_cuda_devices()
         with working("loading vrh"):
             from vrh.cli_run import run_score
 
         return run_score(argv)
 
+    if argv_requests_no_cuda(argv):
+        hide_cuda_devices()
     with working("loading vrh"):
         from vrh.cli_run import run_score
 

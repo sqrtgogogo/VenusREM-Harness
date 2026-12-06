@@ -45,6 +45,10 @@ notes:
     struc_seq*/       optional; built from pdbs/ if missing (then reused)
   ProSST tokens: --struc_build_workers N (default min(CPUs, 16); 1 = sequential).
     --subgraph_cache_dir DIR reuses the K-independent subgraphs for another K.
+  With-VRH CPU scoring: --score_workers N (default min(CPUs, 16); 0 or 1 = sequential).
+    Cached logits (--reuse_logits_cache) score GPU-free across assays.
+    --no_cuda (or VRH_NO_CUDA=1) never initializes CUDA, so score workers fork
+    even on a GPU machine. A forward that is still required runs on CPU.
   Logits reuse: --write_logits_cache, then --reuse_logits_cache
     (--logits_cache_stage raw is the default, so the VRH head skips the GPU forward).
   Missing checkpoint: TTY asks  Download … into cache? [Y/n]
@@ -245,6 +249,25 @@ def create_parser() -> ArgumentParser:
     )
 
     score = parser.add_argument_group("vrh scoring")
+    score.add_argument(
+        "--score_workers",
+        type=int,
+        default=None,
+        help=(
+            "CPU workers for the with-VRH scoring loop across assays "
+            "(default: min(cpu_count, 16); 0 or 1 = sequential). "
+            "Env: VRH_SCORE_WORKERS"
+        ),
+    )
+    score.add_argument(
+        "--no_cuda",
+        action="store_true",
+        help=(
+            "CPU-only run: do not initialize CUDA, so --score_workers can fork "
+            "on a GPU machine. A backbone forward, if still required, runs on CPU. "
+            "Env: VRH_NO_CUDA=1"
+        ),
+    )
     score.add_argument(
         "--alpha",
         type=str,
@@ -597,6 +620,12 @@ def postprocess_args(args):
         raise SystemExit(str(exc)) from exc
     if getattr(args, "struc_build_workers", None) is not None and args.struc_build_workers < 1:
         raise SystemExit("--struc_build_workers must be >= 1 (1 = sequential)")
+    if getattr(args, "score_workers", None) is not None and args.score_workers < 0:
+        raise SystemExit("--score_workers must be >= 0 (0 or 1 = sequential)")
+    from vrh.env import env_requests_no_cuda
+
+    if not getattr(args, "no_cuda", False) and env_requests_no_cuda():
+        args.no_cuda = True
 
     fasta = getattr(args, "fasta", None)
     pdb = getattr(args, "pdb", None)

@@ -9,13 +9,23 @@ import torch
 from argparse import Namespace
 
 
-def set_deterministic_inference(seed: int = 42) -> None:
+def set_deterministic_inference(seed: int = 42, *, cuda: bool = True) -> None:
+    """Seed Python and PyTorch. ``cuda=False`` does not touch the CUDA runtime.
+
+    ``torch.manual_seed`` calls ``torch.cuda.manual_seed_all`` whenever CUDA
+    is available, and the cuDNN switches can initialize a context.
+    ``--no_cuda`` passes ``cuda=False`` and seeds only the CPU generator, so
+    a later fork is safe.
+    """
     random.seed(seed)
+    if not cuda:
+        torch.default_generator.manual_seed(int(seed))
+        return
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
 
 class CliLogger:

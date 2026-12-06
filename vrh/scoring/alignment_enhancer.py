@@ -174,6 +174,46 @@ def _fast_count_matrix(file_path, tokenizer, logger=None, protein_name=None):
 # Count-matrix cache
 # ---------------------------------------------------------------------------
 
+# Process-local memo used by score workers. One assay worker scores every
+# requested ProSST K; the count matrix is over the 20 amino acids and does
+# not depend on K. Enabled only inside those workers so the sequential path
+# keeps its current build/load pattern.
+_PROCESS_CM = {}
+_PROCESS_CM_ON = False
+_PROCESS_CM_BUILDS = 0
+
+
+def use_process_count_cache(enabled: bool) -> None:
+    """Remember count matrices for the rest of this process.
+
+    ``False`` drops the memo. A score worker turns this on for one protein,
+    scores every K, then turns it off.
+    """
+    global _PROCESS_CM_ON, _PROCESS_CM_BUILDS
+    _PROCESS_CM_ON = bool(enabled)
+    _PROCESS_CM.clear()
+    if enabled:
+        _PROCESS_CM_BUILDS = 0
+
+
+def process_count_cache_builds() -> int:
+    """How many matrices were built (not served from the memo) since it was enabled."""
+    return _PROCESS_CM_BUILDS
+
+
+def _process_cm_key(file_path, tokenizer, suffix):
+    return (os.path.abspath(file_path), _vocab_hash(tokenizer), suffix)
+
+
+def _remember_count_matrix(key, payload, built: bool):
+    global _PROCESS_CM_BUILDS
+    if not _PROCESS_CM_ON or key is None:
+        return
+    _PROCESS_CM[key] = payload
+    if built:
+        _PROCESS_CM_BUILDS += 1
+
+
 def _cm_cache_path(cache_dir, file_path, tokenizer, suffix="aa"):
     """Deterministic cache path for a (alignment file, tokenizer) pair.
 
@@ -192,6 +232,10 @@ def _get_or_build_count_matrix(
 ):
     """Return (count_matrix, aln_start, aln_end), using cache when available."""
     suffix = "struc" if is_structure else "aa"
+    key = _process_cm_key(file_path, tokenizer, suffix) if _PROCESS_CM_ON else None
+    if key is not None and key in _PROCESS_CM:
+        cm, aln_start, aln_end = _PROCESS_CM[key]
+        return cm.clone(), aln_start, aln_end
 
     if cache_dir is not None:
         cp = _cm_cache_path(cache_dir, file_path, tokenizer, suffix)
@@ -199,7 +243,10 @@ def _get_or_build_count_matrix(
             cached = torch.load(cp, map_location="cpu", weights_only=True)
             if logger:
                 logger.debug(f"Count-matrix cache hit: {os.path.basename(cp)}", protein=protein_name)
-            return cached["count_matrix"], cached["aln_start"], cached["aln_end"]
+            payload = (cached["count_matrix"], cached["aln_start"], cached["aln_end"])
+            _remember_count_matrix(key, payload, built=False)
+            cm, aln_start, aln_end = payload
+            return cm.clone() if key is not None else cm, aln_start, aln_end
 
     cm, aln_start, aln_end = _fast_count_matrix(
         file_path, tokenizer, logger=logger, protein_name=protein_name,
@@ -213,6 +260,8 @@ def _get_or_build_count_matrix(
         if logger:
             logger.debug(f"Count-matrix cache saved: {os.path.basename(cp)}", protein=protein_name)
 
+    if key is not None:
+        _remember_count_matrix(key, (cm.clone(), aln_start, aln_end), built=True)
     return cm, aln_start, aln_end
 
 
