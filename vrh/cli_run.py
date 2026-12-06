@@ -207,6 +207,7 @@ def _prepare_single_protein(args, logger, model_key=None):
                     vocabs,
                     workers=getattr(args, "struc_build_workers", None),
                     cache_subgraph_dir=getattr(args, "subgraph_cache_dir", None),
+                    device="cpu" if getattr(args, "no_cuda", False) else None,
                 )
             except Exception as exc:
                 raise SystemExit(
@@ -348,8 +349,14 @@ def run_score(argv=None):
         item == "--use_plddt_decay" or item.startswith("--plddt_decay_mode")
         for item in argv
     )
-    set_deterministic_inference(args.seed)
+    if getattr(args, "no_cuda", False):
+        from vrh.scoring.score_workers import apply_cpu_only
+
+        apply_cpu_only()
+    set_deterministic_inference(args.seed, cuda=not getattr(args, "no_cuda", False))
     logger = CliLogger(level=args.log_level, use_color=should_use_color(args.no_color))
+    if getattr(args, "no_cuda", False):
+        logger.info("CUDA disabled (--no_cuda / VRH_NO_CUDA); device=cpu")
 
     apply_download_policy_from_args(args)
     model_key = resolve_model_name(args)
@@ -401,7 +408,13 @@ def run_score(argv=None):
         from vrh.data.inputs import fill_prosst_tokens_from_pdb
 
         try:
-            fill_prosst_tokens_from_pdb(args, model_key, protein_names, logger)
+            fill_prosst_tokens_from_pdb(
+                args,
+                model_key,
+                protein_names,
+                logger,
+                device="cpu" if getattr(args, "no_cuda", False) else None,
+            )
         except Exception as exc:
             raise SystemExit(
                 f"Could not build ProSST structure tokens from PDB: {exc}\n"
@@ -504,10 +517,17 @@ def run_score(argv=None):
             assays=[],
         )
         if _score_reason == "gpu-forward":
-            logger.info(
-                "Score workers: sequential (this run still computes logits on GPU; "
-                "--reuse_logits_cache scores on CPU across assays)"
-            )
+            if getattr(args, "no_cuda", False):
+                logger.info(
+                    "Score workers: sequential (logits are still computed in this "
+                    "process, on CPU). --reuse_logits_cache parallelizes the "
+                    "with-VRH head across assays."
+                )
+            else:
+                logger.info(
+                    "Score workers: sequential (this run still computes logits on GPU; "
+                    "--reuse_logits_cache scores on CPU across assays)"
+                )
 
     for model_idx, model_name in enumerate(args.model_name):
         if _run_parallel:

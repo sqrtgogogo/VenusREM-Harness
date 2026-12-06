@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 import sys
 
-from vrh.env import first_env
+from vrh.env import first_env, hide_cuda_devices
 
 # Cap so a 128-core host does not spawn one score process per core
 # (each process imports torch). Override with --score_workers / the env var.
@@ -58,6 +58,23 @@ def resolve_score_workers(workers=None) -> int:
     return count
 
 
+def apply_cpu_only() -> None:
+    """Hide CUDA and pin already-imported scoring modules to CPU.
+
+    ``CUDA_VISIBLE_DEVICES`` is cleared so children and any not-yet-started
+    CUDA runtime see no GPU. Module-level ``device`` strings are set to
+    ``cpu`` so a process that imported torch on a GPU box does not later
+    call ``.to("cuda")`` or ``torch.cuda.manual_seed_all``.
+    """
+    hide_cuda_devices()
+    import sys
+
+    for name in ("vrh.cli_run", "vrh.scoring.score_protein"):
+        module = sys.modules.get(name)
+        if module is not None and hasattr(module, "device"):
+            module.device = "cpu"
+
+
 def cuda_is_initialized() -> bool:
     """True when this process already owns a CUDA context."""
     try:
@@ -80,11 +97,13 @@ def resolve_score_start_method(
     """Return ``fork``, ``spawn``, or ``sequential``.
 
     Pure-CPU reuse (cached logits, CUDA not initialized) uses ``fork``.
-    A parent that has already called into CUDA uses ``spawn``, so workers
-    do not inherit that context. The structure-token build documents the
-    same deadlock and therefore always spawns. A run that still computes
-    logits on GPU stays ``sequential``: the backbone forward remains in
-    the parent process.
+    ``--no_cuda`` keeps the parent in that state even when a GPU is
+    present, so score workers fork. A parent that has already called into
+    CUDA uses ``spawn``, so workers do not inherit that context. The
+    structure-token build documents the same deadlock and therefore always
+    spawns. A run that still computes logits stays ``sequential``: the
+    backbone forward remains in the parent process (on CPU when
+    ``--no_cuda`` is set).
     """
     if needs_gpu_forward:
         return "sequential"

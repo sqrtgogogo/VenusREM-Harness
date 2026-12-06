@@ -80,6 +80,7 @@ def _fake_load_tokenizer(model_name, args, logger, adapter_cls):
 @pytest.fixture(autouse=True)
 def _clear_score_env(monkeypatch):
     monkeypatch.delenv("VRH_SCORE_WORKERS", raising=False)
+    monkeypatch.delenv("VRH_NO_CUDA", raising=False)
 
 
 def test_default_workers_follow_cpu_count_and_cap(monkeypatch):
@@ -138,6 +139,56 @@ def test_zero_workers_and_gpu_forward_stay_sequential(tmp_path):
     (tmp_path / "substitutions" / "b.csv").write_text("mutant,DMS_score\nA1G,0.1\nC2D,0.4\n", encoding="utf-8")
     run, _method, _workers, reason = parallel_score_decision(args, ["a", "b"])
     assert run is False and reason == "gpu-forward"
+
+
+def test_no_cuda_seed_does_not_touch_cuda(monkeypatch):
+    calls = []
+
+    class _Cudnn:
+        deterministic = False
+        benchmark = False
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda seed: calls.append(seed))
+    monkeypatch.setattr(torch.backends, "cudnn", _Cudnn())
+    from vrh.scoring.run_utils import set_deterministic_inference
+
+    set_deterministic_inference(7, cuda=False)
+    assert calls == []
+    set_deterministic_inference(7, cuda=True)
+    # torch.manual_seed seeds CUDA, then the cuda=True path seeds it again.
+    assert calls == [7, 7]
+
+
+def test_cli_hides_cuda_before_importing_torch():
+    import subprocess
+    import sys
+
+    script = """
+import os, sys, types
+os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+assert "torch" not in sys.modules
+seen = {}
+
+def run_score(argv):
+    seen["visible"] = os.environ.get("CUDA_VISIBLE_DEVICES")
+    seen["torch"] = "torch" in sys.modules
+    raise SystemExit(0)
+
+fake = types.ModuleType("vrh.cli_run")
+fake.run_score = run_score
+sys.modules["vrh.cli_run"] = fake
+from vrh.cli import main
+try:
+    main(["--model", "esm2", "--fasta", "x.fasta", "--no_cuda"])
+except SystemExit:
+    pass
+assert seen.get("visible") == "", seen
+assert seen.get("torch") is False
+import torch
+assert torch.cuda.is_initialized() is False
+"""
+    subprocess.check_call([sys.executable, "-c", script])
 
 
 def test_pin_blas_threads_sets_env(monkeypatch):
@@ -384,3 +435,58 @@ def test_parallel_scores_match_sequential(tmp_path, monkeypatch):
     assert serial_files
     for name in serial_files:
         assert parallel_files[name] == serial_files[name], name
+
+    # A GPU box initializes CUDA in set_deterministic_inference unless --no_cuda.
+    # That context would force spawn. --no_cuda must keep it uninitialized and fork.
+    cuda_state = {"initialized": False, "seed_calls": 0}
+
+    def _available():
+        return True
+
+    def _initialized():
+        return cuda_state["initialized"]
+
+    def _manual_seed_all(_seed):
+        cuda_state["initialized"] = True
+        cuda_state["seed_calls"] += 1
+
+    import importlib
+
+    score_protein_mod = importlib.import_module("vrh.scoring.score_protein")
+    monkeypatch.setattr(torch.cuda, "is_available", _available)
+    monkeypatch.setattr(torch.cuda, "is_initialized", _initialized)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", _manual_seed_all)
+    monkeypatch.setattr("vrh.cli_run.device", "cuda")
+    monkeypatch.setattr(score_protein_mod, "device", "cuda")
+
+    no_cuda_out = tmp_path / "no_cuda"
+    run_score([
+        "--model", "esm2",
+        "--base_dir", str(root),
+        "--logits_cache_dir", str(cache),
+        "--reuse_logits_cache",
+        "--logits_cache_stage", "raw",
+        "--cache_miss_policy", "error",
+        "--out_scores_dir", str(no_cuda_out),
+        "--no_cuda",
+        "--score_workers", "2",
+        "--no_color",
+        "--disable_tqdm",
+        "--no_auto_download",
+    ])
+    stats = assay_score.LAST_SCORE_WORKER_STATS
+    assert cuda_state["initialized"] is False
+    assert cuda_state["seed_calls"] == 0
+    assert torch.cuda.is_initialized() is False
+    assert stats["parallel"] is True
+    assert stats["workers"] == 2
+    assert stats["method"] == "fork"
+    assert [row["count_matrix_builds"] for row in stats["assays"]] == [1, 1]
+    import vrh.cli_run as cli_run
+
+    assert cli_run.device == "cpu"
+    assert score_protein_mod.device == "cpu"
+    no_cuda_files = _score_bytes(no_cuda_out)
+    assert no_cuda_files.keys() == serial_files.keys()
+    for name in serial_files:
+        assert no_cuda_files[name] == serial_files[name], name

@@ -281,7 +281,13 @@ def fill_aa_seq_from_pdb(args: Any, logger: Any = None) -> int:
     return written
 
 
-def fill_prosst_tokens_from_pdb(args: Any, model_key: str, protein_names: list[str], logger: Any = None) -> int:
+def fill_prosst_tokens_from_pdb(
+    args: Any,
+    model_key: str,
+    protein_names: list[str],
+    logger: Any = None,
+    device: Optional[str] = None,
+) -> int:
     """Build missing ProSST tokens from PDBs. Returns how many proteins were tokenized."""
     from vrh.naming import is_prosst_key
 
@@ -331,6 +337,7 @@ def fill_prosst_tokens_from_pdb(args: Any, model_key: str, protein_names: list[s
         vocabs,
         workers=workers,
         cache_subgraph_dir=cache_dir,
+        device=device,
     )
     if struc_dir:
         copied = mirror_struc_tokens(dest, struc_dir, [name for _, name in items], vocabs)

@@ -212,6 +212,22 @@ def test_help_mentions_score_workers():
     assert "--score_workers" in help_text
     assert "VRH_SCORE_WORKERS" in help_text
     assert "--struc_build_workers" in help_text
+    assert "--no_cuda" in help_text
+    assert "VRH_NO_CUDA" in help_text
+
+
+def test_no_cuda_flag_and_env(monkeypatch):
+    monkeypatch.delenv("VRH_NO_CUDA", raising=False)
+    args = _parse("--model", "esm2", "--fasta", "prot.fasta", "--no_cuda")
+    assert args.no_cuda is True
+    args = _parse("--model", "esm2", "--fasta", "prot.fasta")
+    assert args.no_cuda is False
+    monkeypatch.setenv("VRH_NO_CUDA", "1")
+    args = _parse("--model", "esm2", "--fasta", "prot.fasta")
+    assert args.no_cuda is True
+    monkeypatch.setenv("VRH_NO_CUDA", "no")
+    args = _parse("--model", "esm2", "--fasta", "prot.fasta")
+    assert args.no_cuda is False
 
 
 def test_needed_structure_vocab_sizes():

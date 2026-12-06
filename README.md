@@ -261,16 +261,31 @@ vrh --model prosst-4096 --base_dir data/proteingym_v1 \
     --struc_seq_dir data/proteingym_v1/struc_seq
 ```
 
-**CPU scoring** (`--score_workers`, or `VRH_SCORE_WORKERS`). After logits are cached, the with-VRH pass does not run the backbone. For each assay it loads the raw logits, mixes in the MSA count matrix, and applies CCD plus RSA/pLDDT decay. That work is CPU-only and independent across the 217 ProteinGym assays. `--score_workers` (default `min(cpu_count, 16)`; `0` or `1` = sequential) spreads it over processes. A VenusREM2 run gives each worker every requested K for its protein, so the K-independent MSA count matrix (20 amino acids) is built or loaded once and reused. With cached logits, with-VRH scoring and the offline z-mean re-ensemble are GPU-free and scale near-linearly across CPU cores, bounded by the single heaviest assay and by disk I/O.
+**CPU scoring** (`--score_workers` / `VRH_SCORE_WORKERS`, `--no_cuda` / `VRH_NO_CUDA`). After logits are cached, the with-VRH pass does not run the backbone. For each assay it loads the raw logits, mixes in the MSA count matrix, and applies CCD plus RSA/pLDDT decay. That work is CPU-only and independent across the 217 ProteinGym assays. `--score_workers` (default `min(cpu_count, 16)`; `0` or `1` = sequential) spreads it over processes. A VenusREM2 run gives each worker every requested K for its protein, so the K-independent MSA count matrix (20 amino acids) is built or loaded once and reused. With cached logits, with-VRH scoring and the offline z-mean re-ensemble are GPU-free and scale near-linearly across CPU cores, bounded by the single heaviest assay and by disk I/O.
+
+`--no_cuda` (or `VRH_NO_CUDA=1`) never initializes a CUDA context: the CLI clears `CUDA_VISIBLE_DEVICES` before importing torch, weights stay on CPU (`device=cpu`, logits `map_location=cpu`), and the process does not call `torch.cuda.manual_seed_all`. Because the parent has no CUDA context, `--score_workers` forks across assays even on a machine that has a GPU. If a backbone forward is still required, it runs on CPU (slower) instead of failing. Seeding CUDA, which the default run does when a GPU is present, forces `spawn` instead of `fork`; `--no_cuda` is what keeps the fork path.
+
+Recommended two-stage pipeline on one GPU box:
 
 ```bash
+# Stage 1 — GPU. Write raw backbone logits once.
+vrh --model venusrem2 --base_dir data/proteingym_v1 \
+    --alpha 0 --scoring_mode log_odds --background_weight 0 \
+    --no_rsa_decay --no_plddt_decay \
+    --logits_cache_dir cache/venusrem2 --write_logits_cache \
+    --logits_cache_stage raw \
+    --out_scores_dir result/venusrem2_raw
+
+# Stage 2 — CPU, same machine. No CUDA context, so workers fork.
 vrh --model venusrem2 --base_dir data/proteingym_v1 \
     --logits_cache_dir cache/venusrem2 --reuse_logits_cache \
-    --score_workers 16 \
+    --no_cuda --score_workers 16 \
     --out_scores_dir result/venusrem2_vrh
 ```
 
-Parallel and sequential runs write the same score files. If logits still have to be computed, scoring stays in the parent process. If CUDA is already initialized, CPU reuse uses `spawn` instead of `fork` (the structure-token build always spawns, for the same CUDA-context reason). Experimental DMS scores also request a raw-backbone column; cache that tensor too, or pass `--no_print_compare_spearman`, or the run stays sequential.
+Parallel and sequential runs write the same score files. If logits still have to be computed, scoring stays in this process (GPU by default, CPU with `--no_cuda`). If CUDA is already initialized, CPU reuse uses `spawn` instead of `fork` (the structure-token build always spawns, for the same CUDA-context reason). Experimental DMS scores also request a raw-backbone column; cache that tensor too, or pass `--no_print_compare_spearman`, or the run stays in-process.
+
+Offline re-ensembling does not need a GPU or another `vrh` run. Stage 2 already writes each ProSST K column and the z-mean `VenusREM2` column. A later script in the style of `recompute_ensemble.py` only reads those score CSVs and re-averages the per-model columns.
 
 ## Models
 
@@ -312,6 +327,7 @@ ProSST scores structure tokens, not a raw PDB. Missing tokens are built from `pd
 | `--out_scores_dir` | `result` |
 | `--struc_build_workers` | `min(cpu_count, 16)` (`1` = sequential; env `VRH_STRUC_BUILD_WORKERS`) |
 | `--score_workers` | `min(cpu_count, 16)` (`0` or `1` = sequential; env `VRH_SCORE_WORKERS`) |
+| `--no_cuda` | off (env `VRH_NO_CUDA=1` forces CPU and skips CUDA init) |
 | `--subgraph_cache_dir` | unset (env `VRH_SUBGRAPH_CACHE_DIR`) |
 | `--logits_cache_stage` | `raw` |
 | `--no_auto_download` | off (download if missing) |
