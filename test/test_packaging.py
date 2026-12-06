@@ -36,6 +36,12 @@ def test_manifest_prunes_non_install_trees():
         assert f"prune {name}" in lines
 
 
+def test_prosst_extra_includes_sklearn():
+    text = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    prosst = text.split("prosst = [", 1)[1].split("]", 1)[0]
+    assert "scikit-learn" in prosst
+
+
 def test_setuptools_does_not_collect_extra_trees():
     text = (REPO / "pyproject.toml").read_text(encoding="utf-8")
     assert 'include = ["vrh*"]' in text

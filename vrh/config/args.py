@@ -42,7 +42,11 @@ notes:
   --base_dir needs substitutions/. aa_seq/ is optional if pdbs/ is present.
     aa_seq_aln_a2m*/  (MSA; missing → α=0)
     pdbs*/            enough for saprot / prosst / venusrem2 / esmif / proteinmpnn
-    struc_seq*/       optional; built from pdbs/ if missing
+    struc_seq*/       optional; built from pdbs/ if missing (then reused)
+  ProSST tokens: --struc_build_workers N (default min(CPUs, 16); 1 = sequential).
+    --subgraph_cache_dir DIR reuses the K-independent subgraphs for another K.
+  Logits reuse: --write_logits_cache, then --reuse_logits_cache
+    (--logits_cache_stage raw is the default, so the VRH head skips the GPU forward).
   Missing checkpoint: TTY asks  Download … into cache? [Y/n]
   Missing data: vrh exits and prints the expected layout.
   scores write to result/. Column: {backbone}__vrh.
@@ -157,6 +161,25 @@ def create_parser() -> ArgumentParser:
         type=str,
         default=None,
         help="optional subdir under --struc_seq_dir (e.g. 2048)",
+    )
+    data.add_argument(
+        "--struc_build_workers",
+        type=int,
+        default=None,
+        help=(
+            "CPU workers for the ProSST structure-token build "
+            "(default: min(cpu_count, 16); 1 = sequential). "
+            "Env: VRH_STRUC_BUILD_WORKERS"
+        ),
+    )
+    data.add_argument(
+        "--subgraph_cache_dir",
+        type=str,
+        default=None,
+        help=(
+            "reuse K-independent ProSST subgraphs so another K does not rebuild them "
+            "(env: VRH_SUBGRAPH_CACHE_DIR)"
+        ),
     )
     data.add_argument(
         "--protein_list",
@@ -572,6 +595,8 @@ def postprocess_args(args):
         args.scoring_strategy = normalize_scoring_strategy(args.scoring_strategy)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    if getattr(args, "struc_build_workers", None) is not None and args.struc_build_workers < 1:
+        raise SystemExit("--struc_build_workers must be >= 1 (1 = sequential)")
 
     fasta = getattr(args, "fasta", None)
     pdb = getattr(args, "pdb", None)

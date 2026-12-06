@@ -60,7 +60,7 @@ vrh dashboard
 
 ```bash
 # when you actually use that model — these extras can clash with a custom torch
-pip install "vrh[prosst]"    # VenusREM2 / ProSST (torch-geometric / torch-scatter)
+pip install "vrh[prosst]"    # VenusREM2 / ProSST (torch-geometric / torch-scatter / scikit-learn)
 pip install "vrh[s3f]"       # S3F / S2F (Python <3.11)
 pip install "vrh[carp]"
 pip install "vrh[esm3]"
@@ -74,7 +74,7 @@ Editable: `pip install -e .` then add a backbone extra as needed.
 |-------|-----|
 | (core) / `[all]` | ESM-2 scoring, `vrh` CLI, local dashboard |
 | `[cli]` / `[dashboard]` / `[recommended]` | aliases of the default install |
-| `[prosst]` | VenusREM2 / ProSST (install when you use `--model venusrem2`) |
+| `[prosst]` | VenusREM2 / ProSST, including scikit-learn for structure tokens |
 | `[carp]`, `[esm3]`, `[s3f]` | other backbones (`[s3f]`: Python &lt; 3.11) |
 | `[dev]` | pytest / ruff |
 
@@ -175,7 +175,7 @@ data/my_assay/
   aa_seq/                # optional if pdbs/ is present
   pdbs/
   aa_seq_aln_a2m_af2cf/  # MSA (optional)
-  struc_seq/             # optional; built from pdbs/ if missing
+  struc_seq/             # optional; built from pdbs/ if missing, then reused
 ```
 
 **Downloads.** Hugging Face data stay at [`tyang816/VenusREM2`](https://huggingface.co/datasets/tyang816/VenusREM2) (not this Git repo). Private repos: `HF_TOKEN` or `hf auth login`. Weights: `~/.cache/vrh/weights` or `$VRH_CACHE`.
@@ -218,12 +218,47 @@ vrh --fasta prot.fasta --mutants m.csv --alpha 0 --scoring_mode log_odds \
     --no_rsa_decay --no_plddt_decay --background_weight 0
 ```
 
-Reuse one forward pass across heads:
+### Reusing intermediates
+
+Raw logits and structure-token FASTAs were already reusable. The subgraph cache in this section is new. A second run uses them to skip work the first run already did.
+
+**Raw logits** (`--logits_cache_dir`, `--write_logits_cache`, `--reuse_logits_cache`, `--logits_cache_stage`). The default stage is `raw`: the file is the backbone forward, before MSA fusion and CCD. A later run with the same model, stage, and `--logits_cache_tag` loads that tensor and applies a different head without another GPU forward. `--cache_miss_policy error` refuses to recompute when a file is missing.
 
 ```bash
-CACHE="--logits_cache_dir cache/esm2 --reuse_logits_cache --write_logits_cache --logits_cache_tag esm2_v1"
-vrh --base_dir data/my_assay $CACHE --out_scores_dir result/raw --alpha 0
-vrh --base_dir data/my_assay $CACHE --out_scores_dir result/vrh
+# 1. Raw backbone once (no VRH). Writes per-protein logits.
+vrh --model prosst-2048 --base_dir data/proteingym_v1 \
+    --alpha 0 --scoring_mode log_odds --background_weight 0 \
+    --no_rsa_decay --no_plddt_decay \
+    --logits_cache_dir cache/prosst2048 --write_logits_cache \
+    --logits_cache_stage raw \
+    --out_scores_dir result/prosst2048_raw
+
+# 2. Full VRH recipe. The GPU forward is skipped on cache hit.
+vrh --model prosst-2048 --base_dir data/proteingym_v1 \
+    --logits_cache_dir cache/prosst2048 --reuse_logits_cache \
+    --logits_cache_stage raw \
+    --out_scores_dir result/prosst2048_vrh
+```
+
+The same pair works for any backbone. ESM-2, with an explicit tag so two checkpoints cannot share a file:
+
+```bash
+CACHE="--logits_cache_dir cache/esm2 --logits_cache_tag esm2_v1 --logits_cache_stage raw"
+vrh --base_dir data/my_assay $CACHE --write_logits_cache --out_scores_dir result/raw --alpha 0
+vrh --base_dir data/my_assay $CACHE --reuse_logits_cache --out_scores_dir result/vrh
+```
+
+**Structure tokens** (`--struc_seq_dir`). ProSST does not read a raw PDB at score time. If `struc_seq/` (or the directory you pass) already has `<K>/<protein>.fasta`, that file is used and the token build is skipped. Tokens built because the directory was missing are copied back into it, so the next run reuses them. A single-protein run keeps them under `<out>/_inputs/struc_seq` unless you pass `--struc_seq_dir`.
+
+**Subgraph cache** (`--subgraph_cache_dir`, or `VRH_SUBGRAPH_CACHE_DIR`) is new. The token pipeline is: subgraphs from the PDB, one shared autoencoder (`AE.pt`), then a per-K KMeans (`{K}.joblib`). Subgraphs and the autoencoder do not depend on K. One build emits every requested K (VenusREM2's six codebooks) from a single subgraph pass and a single autoencoder forward. Point a later K at the same cache and the subgraph step is skipped; that K still runs the autoencoder and its own KMeans. The cache can be large.
+
+```bash
+vrh --model prosst-2048 --base_dir data/proteingym_v1 \
+    --subgraph_cache_dir cache/prosst_subgraphs \
+    --struc_build_workers 16
+vrh --model prosst-4096 --base_dir data/proteingym_v1 \
+    --subgraph_cache_dir cache/prosst_subgraphs \
+    --struc_seq_dir data/proteingym_v1/struc_seq
 ```
 
 ## Models
@@ -251,7 +286,7 @@ vrh --base_dir data/my_assay $CACHE --out_scores_dir result/vrh
 | `rita`, `rita-s`, `rita-m`, `rita-l` | RITA (default XL) | FASTA |
 | `auto` | any Hugging Face masked LM | `--model_id` |
 
-ProSST does not read a raw PDB; it needs precomputed structure tokens. Inverse-folding and causal LMs cannot use `--scoring_strategy masked-marginals`.
+ProSST scores structure tokens, not a raw PDB. Missing tokens are built from `pdbs/` on CPU (`--struc_build_workers`, default `min(cpu_count, 16)`; `VRH_STRUC_BUILD_WORKERS=1` or `--struc_build_workers 1` is the sequential build). Parallel and sequential builds write the same tokens. Inverse-folding and causal LMs cannot use `--scoring_strategy masked-marginals`.
 
 | Flag | Default |
 |------|---------|
@@ -264,6 +299,9 @@ ProSST does not read a raw PDB; it needs precomputed structure tokens. Inverse-f
 | `--rsa_decay_mode` / `--plddt_decay_mode` | `above_mean` |
 | `--task_type` | `default` |
 | `--out_scores_dir` | `result` |
+| `--struc_build_workers` | `min(cpu_count, 16)` (`1` = sequential; env `VRH_STRUC_BUILD_WORKERS`) |
+| `--subgraph_cache_dir` | unset (env `VRH_SUBGRAPH_CACHE_DIR`) |
+| `--logits_cache_stage` | `raw` |
 | `--no_auto_download` | off (download if missing) |
 
 `--disable_adaptive_ccd` turns the coherence gate off (`bg_scale = 1`). `--no_rsa_decay` / `--no_plddt_decay` drop those terms. ProteinGym ablation stages:

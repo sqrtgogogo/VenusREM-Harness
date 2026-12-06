@@ -195,6 +195,51 @@ def _copy_struc_tokens(
         shutil.copy2(flat_src, flat_dest)
 
 
+def mirror_struc_tokens(
+    src: str,
+    dest: str,
+    names: Sequence[str],
+    vocab_sizes: Sequence[int],
+) -> int:
+    """Copy new token FASTAs into ``--struc_seq_dir`` so the next run reuses them.
+
+    Existing files are left untouched. Returns how many files were copied.
+    A directory that cannot be created or written is skipped; the run's own
+    ``_inputs/struc_seq`` copy is still used for scoring.
+    """
+    if not src or not dest or not names:
+        return 0
+    src = os.path.abspath(src)
+    dest = os.path.abspath(dest)
+    if src == dest or not os.path.isdir(src):
+        return 0
+    try:
+        os.makedirs(dest, exist_ok=True)
+    except OSError:
+        return 0
+    copied = 0
+    for name in names:
+        for vocab in vocab_sizes:
+            nested_src = os.path.join(src, str(vocab), f"{name}.fasta")
+            nested_dest = os.path.join(dest, str(vocab), f"{name}.fasta")
+            if os.path.isfile(nested_src) and not os.path.isfile(nested_dest):
+                try:
+                    os.makedirs(os.path.dirname(nested_dest), exist_ok=True)
+                    shutil.copy2(nested_src, nested_dest)
+                except OSError:
+                    return copied
+                copied += 1
+        flat_src = os.path.join(src, f"{name}.fasta")
+        flat_dest = os.path.join(dest, f"{name}.fasta")
+        if len(vocab_sizes) == 1 and os.path.isfile(flat_src) and not os.path.isfile(flat_dest):
+            try:
+                shutil.copy2(flat_src, flat_dest)
+            except OSError:
+                return copied
+            copied += 1
+    return copied
+
+
 def list_pdb_stems(pdb_dir: Optional[str]) -> list[str]:
     if not pdb_dir or not os.path.isdir(pdb_dir):
         return []
@@ -251,6 +296,8 @@ def fill_prosst_tokens_from_pdb(args: Any, model_key: str, protein_names: list[s
     struc_dir = getattr(args, "struc_seq_dir", None)
     missing = [n for n in protein_names if not _has_struc_tokens(struc_dir, n, vocabs)]
     if not missing:
+        if logger and struc_dir:
+            logger.info(f"Reusing ProSST structure tokens from {struc_dir}")
         return 0
     pdb_dir = getattr(args, "pdb_dir", None)
     items = []
@@ -264,11 +311,32 @@ def fill_prosst_tokens_from_pdb(args: Any, model_key: str, protein_names: list[s
     for name in protein_names:
         if struc_dir:
             _copy_struc_tokens(struc_dir, dest, name, vocabs)
+    workers = getattr(args, "struc_build_workers", None)
+    cache_dir = getattr(args, "subgraph_cache_dir", None)
     if logger:
+        from vrh.baseline.prosst.structure_tokens import resolve_struc_build_workers
+
+        try:
+            worker_label = str(resolve_struc_build_workers(workers))
+        except ValueError:
+            worker_label = str(workers)
+        cache_note = f", subgraph_cache={cache_dir}" if cache_dir else ""
         logger.info(
             f"Building ProSST structure tokens from PDB for {len(items)} protein(s) "
-            f"(K={','.join(str(v) for v in vocabs)})"
+            f"(K={','.join(str(v) for v in vocabs)}, workers={worker_label}{cache_note})"
         )
-    generate_struc_seq_from_pdbs(items, dest, vocabs)
+    generate_struc_seq_from_pdbs(
+        items,
+        dest,
+        vocabs,
+        workers=workers,
+        cache_subgraph_dir=cache_dir,
+    )
+    if struc_dir:
+        copied = mirror_struc_tokens(dest, struc_dir, [name for _, name in items], vocabs)
+        if logger and copied:
+            logger.info(
+                f"Saved ProSST structure tokens to {struc_dir} for reuse ({copied} file(s))"
+            )
     args.struc_seq_dir = dest
     return len(items)

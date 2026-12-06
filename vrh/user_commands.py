@@ -183,6 +183,7 @@ def run_doctor(argv: Optional[list[str]] = None) -> int:
         ("biotite", "biotite", "core: PDB I/O / RSA", True),
         ("fastapi", "fastapi", "core: vrh dashboard", True),
         ("torch_geometric", "torch-geometric", "ProSST / VenusREM2  pip install 'vrh[prosst]'", False),
+        ("sklearn", "scikit-learn", "ProSST structure tokens  pip install 'vrh[prosst]'", False),
         ("esm", "esm", "ESM-3  pip install 'vrh[esm3]'", False),
         ("sequence_models", "sequence-models", "CARP  pip install 'vrh[carp]'", False),
     ]
