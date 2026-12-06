@@ -16,6 +16,8 @@ from pathos.multiprocessing import Pool
 from pathos.threading import ThreadPool
 from pathlib import Path
 
+from .parallel import iter_spawn_map
+
 def iter_parallel_map(func, data, workers: int = 2):
     if workers <= 1:
         return map(func, data)
@@ -286,6 +288,18 @@ def process_pdb_file(
     return subgraphs, result_dict, len(anchor_nodes)
 
 
+def _subgraph_job(job):
+    """Picklable worker for :func:`iter_spawn_map` (one PDB per job)."""
+    pdb_file, subgraph_depth, max_distance, num_threads, cache_subgraph_dir = job
+    return process_pdb_file(
+        pdb_file,
+        subgraph_depth,
+        max_distance,
+        num_threads,
+        cache_subgraph_dir,
+    )
+
+
 def pdb_conventer(
     pdb_files,
     subgraph_depth,
@@ -300,18 +314,16 @@ def pdb_conventer(
     error_proteins, error_messages = [], []
 
     dataset, results, node_counts = [], [], []
-    # multi process
-
-    def handle_pdf_file(pdb_file):
-        return process_pdb_file(
-            pdb_file,
-            subgraph_depth,
-            max_distance,
-            num_threads,
-            cache_subgraph_dir,
-        )
-        
-    for result in tqdm(iter_parallel_map(handle_pdf_file, pdb_files, num_processes), total=len(pdb_files)):
+    # Spawn (not fork): the parent may already have initialized CUDA.
+    # imap keeps PDB order so token rows stay aligned with pdb_files.
+    jobs = [
+        (pdb_file, subgraph_depth, max_distance, num_threads, cache_subgraph_dir)
+        for pdb_file in pdb_files
+    ]
+    for result in tqdm(
+        iter_spawn_map(_subgraph_job, jobs, num_processes),
+        total=len(jobs),
+    ):
         pdb_subgraphs, result_dict, node_count = result
         if pdb_subgraphs is None:
             error_proteins.append(result_dict["name"])
@@ -348,7 +360,11 @@ def pdb_conventer(
 
     data_loader = DataLoader(
         dataset,
-        num_workers=num_processes,
+        # In-process collation. DataLoader workers fork this process, and
+        # SSTPredictor has already initialized CUDA, which deadlocks the next
+        # vocabulary. Subgraph construction is the parallel step (spawn imap
+        # above); batches are deterministic with shuffle=False either way.
+        num_workers=0,
         batch_sampler=BatchSampler(
             node_counts, max_batch_nodes=max_batch_nodes, shuffle=False
         ),

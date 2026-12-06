@@ -96,8 +96,8 @@ def test_fill_prosst_keeps_existing_tokens(tmp_path, monkeypatch):
     (pdbs / "new.pdb").write_text("ATOM\n")
     generated = []
 
-    def fake_gen(items, dest, vocabs):
-        generated.append((list(items), dest, list(vocabs)))
+    def fake_gen(items, dest, vocabs, workers=None, cache_subgraph_dir=None, device=None):
+        generated.append((list(items), dest, list(vocabs), workers, cache_subgraph_dir))
         for _path, name in items:
             nested = Path(dest) / "2048"
             nested.mkdir(parents=True, exist_ok=True)
@@ -117,6 +117,11 @@ def test_fill_prosst_keeps_existing_tokens(tmp_path, monkeypatch):
     )
     assert fill_prosst_tokens_from_pdb(args, "prosst-2048", ["keep", "new"]) == 1
     assert generated[0][0] == [(str(pdbs / "new.pdb"), "new")]
+    assert generated[0][3] is None
+    assert generated[0][4] is None
+    # New tokens are copied back so a later run can reuse --struc_seq_dir.
+    assert (user / "2048" / "new.fasta").read_text() == ">new\n0\n"
+    assert (user / "2048" / "keep.fasta").read_text() == ">keep\n1,2\n"
     dest = Path(args.struc_seq_dir)
     assert (dest / "2048" / "keep.fasta").read_text() == ">keep\n1,2\n"
     assert (dest / "2048" / "new.fasta").is_file()

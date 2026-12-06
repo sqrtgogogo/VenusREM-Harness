@@ -165,6 +165,34 @@ def test_fasta_rejects_mutants_and_mutant_sites_together():
         )
 
 
+def test_struc_build_workers_flag():
+    args = _parse("--model", "prosst-2048", "--pdb", "prot.pdb", "--struc_build_workers", "4")
+    assert args.struc_build_workers == 4
+    assert args.subgraph_cache_dir is None
+    args = _parse(
+        "--model",
+        "prosst-2048",
+        "--pdb",
+        "prot.pdb",
+        "--subgraph_cache_dir",
+        "cache/subgraphs",
+    )
+    assert args.struc_build_workers is None
+    assert args.subgraph_cache_dir == "cache/subgraphs"
+
+
+def test_struc_build_workers_rejects_zero():
+    with pytest.raises(SystemExit, match="struc_build_workers"):
+        _parse("--model", "prosst-2048", "--pdb", "prot.pdb", "--struc_build_workers", "0")
+
+
+def test_help_mentions_struc_build_workers():
+    help_text = create_parser().format_help()
+    assert "--struc_build_workers" in help_text
+    assert "--subgraph_cache_dir" in help_text
+    assert "VRH_STRUC_BUILD_WORKERS" in help_text
+
+
 def test_needed_structure_vocab_sizes():
     from vrh.baseline.prosst.structure_tokens import needed_structure_vocab_sizes
 

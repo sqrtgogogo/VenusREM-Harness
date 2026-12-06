@@ -182,12 +182,14 @@ def _prepare_single_protein(args, logger, model_key=None):
         from vrh.baseline.prosst.structure_tokens import (
             generate_struc_seq_from_pdb,
             needed_structure_vocab_sizes,
+            resolve_struc_build_workers,
             resolve_structure_fasta_path,
         )
 
         vocabs = needed_structure_vocab_sizes(model_key, args)
+        user_struc = getattr(args, "struc_seq_dir", None)
         already = None
-        if getattr(args, "struc_seq_dir", None):
+        if user_struc:
             already = resolve_structure_fasta_path(
                 args, meta["name"], f"AI4Protein/ProSST-{vocabs[0]}"
             )
@@ -196,17 +198,35 @@ def _prepare_single_protein(args, logger, model_key=None):
         else:
             pdb_file = os.path.join(meta["pdb_dir"], f"{meta['name']}.pdb")
             struc_dir = os.path.join(inputs_root, "struc_seq")
+            try:
+                worker_label = str(
+                    resolve_struc_build_workers(getattr(args, "struc_build_workers", None))
+                )
+            except ValueError:
+                worker_label = str(getattr(args, "struc_build_workers", None))
             logger.info(
-                f"Building ProSST structure tokens from PDB (K={','.join(str(v) for v in vocabs)})"
+                "Building ProSST structure tokens from PDB "
+                f"(K={','.join(str(v) for v in vocabs)}, workers={worker_label})"
             )
             try:
-                generate_struc_seq_from_pdb(pdb_file, struc_dir, meta["name"], vocabs)
+                generate_struc_seq_from_pdb(
+                    pdb_file,
+                    struc_dir,
+                    meta["name"],
+                    vocabs,
+                    workers=getattr(args, "struc_build_workers", None),
+                    cache_subgraph_dir=getattr(args, "subgraph_cache_dir", None),
+                )
             except Exception as exc:
                 raise SystemExit(
                     f"Could not build ProSST structure tokens from {pdb_file}: {exc}\n"
                     "Install extras with pip install -e '.[prosst]', or pass --struc_seq_dir."
                 ) from exc
             args.struc_seq_dir = struc_dir
+            if user_struc:
+                from vrh.data.inputs import mirror_struc_tokens
+
+                mirror_struc_tokens(struc_dir, user_struc, [meta["name"]], vocabs)
     return meta
 
 
