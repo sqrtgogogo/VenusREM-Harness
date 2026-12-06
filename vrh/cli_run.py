@@ -12,10 +12,7 @@ from scipy.stats import spearmanr
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
-from vrh.backbone import (
-    BaselineState,
-    resolve_structure_fasta_path,
-)
+from vrh.backbone import BaselineState
 from vrh.config import create_parser, postprocess_args
 from vrh.models import (
     apply_model_defaults,
@@ -28,7 +25,6 @@ from vrh.models.download_policy import (
     apply_download_policy_from_args,
     get_download_policy,
 )
-from vrh.scoring.mutant_parse import MutantParseError
 from vrh.user_commands import (
     GETTING_STARTED,
     build_demo_argv,
@@ -65,14 +61,9 @@ def _zmean_columns(frame: pd.DataFrame, columns: list[str]) -> np.ndarray:
     return np.nanmean(np.vstack(mats), axis=0)
 from vrh.scoring import (
     CliLogger,
-    build_logits_cache_path,
     format_name_preview,
     has_experimental_dms,
-    print_compare_table_header,
-    print_compare_table_row,
-    print_score_preview,
     read_names,
-    score_protein,
     set_deterministic_inference,
     should_use_color,
 )
@@ -489,10 +480,40 @@ def run_score(argv=None):
     if official:
         args.structure_vocab_subdir = None
 
+    from vrh.scoring.assay_score import (
+        _record_stats,
+        parallel_score_decision,
+        score_assays_parallel,
+        score_one_protein_model,
+        write_model_summary,
+    )
+
+    _run_parallel, _score_method, _score_workers, _score_reason = parallel_score_decision(
+        args, protein_names
+    )
+    if _run_parallel:
+        score_assays_parallel(
+            args, logger, protein_names, adapter_cls, _score_method, _score_workers
+        )
+    else:
+        _record_stats(
+            method="sequential",
+            workers=1,
+            parallel=False,
+            reason=_score_reason,
+            assays=[],
+        )
+        if _score_reason == "gpu-forward":
+            logger.info(
+                "Score workers: sequential (this run still computes logits on GPU; "
+                "--reuse_logits_cache scores on CPU across assays)"
+            )
+
     for model_idx, model_name in enumerate(args.model_name):
+        if _run_parallel:
+            break
         corrs = []
         raw_corrs = []
-        compare_table_printed = False
         if args.model_out_name:
             display_name = args.model_out_name[model_idx]
         else:
@@ -543,9 +564,7 @@ def run_score(argv=None):
                 hint = f' Install with: pip install "vrh[{extra}]"' if extra else ""
                 raise SystemExit(f"Missing dependency for --model {model_key}: {exc}.{hint}") from exc
             state = adapter.state
-        model = state.model
         tokenizer = state.tokenizer
-        model_max_residue_len = state.model_max_residue_len
         if getattr(args, "scoring_strategy", None) == MASKED_MARGINALS:
             try:
                 require_tokenizer_mask(model_key, tokenizer)
@@ -559,247 +578,36 @@ def run_score(argv=None):
             leave=True,
             dynamic_ncols=True,
         )
+        compare_state = {"printed": False}
         for idx, protein_name in enumerate(protein_progress):
-            logger.info(f"Scoring protein {idx+1}/{len(protein_names)}", protein=protein_name)
-
-            residue_fasta = f"{args.aa_seq_dir}/{protein_name}.fasta"
-            structure_fasta = resolve_structure_fasta_path(args, protein_name, model_name)
-            pdb_file = (
-                f"{args.pdb_dir}/{protein_name}.pdb"
-                if args.pdb_dir and os.path.exists(f"{args.pdb_dir}/{protein_name}.pdb")
-                else None
+            score_one_protein_model(
+                args,
+                logger,
+                protein_names,
+                protein_name,
+                idx,
+                model_name,
+                model_idx,
+                state,
+                adapter,
+                corrs,
+                raw_corrs,
+                compare_state,
             )
-            mutant_file = f"{args.mutant_dir}/{protein_name}.csv"
-
-            aa_seq_aln_file = None
-            struc_seq_aln_file = None
-            if args.logit_mode is not None:
-                aln_dir = getattr(args, "aa_seq_aln_dir", None)
-                if "aa_seq_aln" in args.logit_mode and aln_dir:
-                    for suffix in (".a2m", ".a3m", ".fasta"):
-                        cand = os.path.join(aln_dir, f"{protein_name}{suffix}")
-                        if os.path.exists(cand):
-                            aa_seq_aln_file = cand
-                            break
-                struc_aln_dir = getattr(args, "struc_seq_aln_dir", None)
-                if "struc_seq_aln" in args.logit_mode and struc_aln_dir:
-                    cand = os.path.join(struc_aln_dir, f"{protein_name}.fasta")
-                    if os.path.exists(cand):
-                        struc_seq_aln_file = cand
-
-            if not os.path.exists(residue_fasta):
-                raise SystemExit(f"Missing FASTA: {residue_fasta}")
-            if os.path.exists(f"{args.out_scores_dir}/scores/{protein_name}.csv"):
-                mutant_file = f"{args.out_scores_dir}/scores/{protein_name}.csv"
-            if not os.path.exists(mutant_file):
-                raise SystemExit(f"Missing mutants CSV: {mutant_file}")
-            mutant_df = pd.read_csv(mutant_file)
-            if "mutant" not in mutant_df.columns:
-                raise SystemExit(f"{mutant_file} needs a 'mutant' column (e.g. A42G)")
-
-            if args.model_out_name:
-                model_out_name = args.model_out_name[model_idx]
-            else:
-                model_out_name = model_name.split("/")[-1]
-
-            backbone_name = model_name.split("/")[-1]
-            raw_col = f"{backbone_name}__raw_backbone"
-            venusrem2_col = model_out_name
-            raw_logits_cache_path = build_logits_cache_path(
-                args=args, protein_name=protein_name,
-                model_name=model_name, variant_label="raw_backbone",
-            )
-            venusrem2_logits_cache_path = build_logits_cache_path(
-                args=args, protein_name=protein_name,
-                model_name=model_name, variant_label="venusrem2_main",
-            )
-
-            if adapter is not None:
-                baseline_fwd_fn = adapter.create_forward_fn(
-                    protein_name, pdb_file, structure_fasta, idx, logger
-                )
-                native_scorer = (
-                    None
-                    if getattr(args, "disable_native_scorer", False)
-                    else adapter.create_native_scorer_fn(protein_name, logger)
-                )
-            else:
-                from vrh.backbone.baseline_dispatch import (
-                    create_baseline_forward_fn,
-                    create_native_scorer_fn,
-                )
-                baseline_fwd_fn = create_baseline_forward_fn(
-                    state, args, protein_name, pdb_file, structure_fasta, idx, device, logger
-                )
-                native_scorer = (
-                    None
-                    if getattr(args, "disable_native_scorer", False)
-                    else create_native_scorer_fn(
-                        state, args, protein_name, device, logger
-                    )
-                )
-
-            score_kwargs = dict(
-                model=model,
-                tokenizer=tokenizer,
-                residue_fasta=residue_fasta,
-                structure_fasta=structure_fasta,
-                mutant_df=mutant_df,
-                sample_size=args.sample_size,
-                sample_ratio=args.sample_ratio,
-                sample_times=args.sample_times,
-                protein_name=protein_name,
-                backbone_mode=args.backbone_mode,
-                pdb_file=pdb_file,
-                max_residue_len=model_max_residue_len,
-                long_seq_mode=args.long_seq_mode,
-                long_seq_overlap=args.long_seq_overlap,
-                show_progress=args.show_progress,
-                logger=logger,
-                scoring_mode=args.scoring_mode,
-                background_weight=args.background_weight,
-                reuse_logits_cache=args.reuse_logits_cache,
-                write_logits_cache=args.write_logits_cache,
-                cache_miss_policy=args.cache_miss_policy,
-                logits_cache_stage=args.logits_cache_stage,
-                calibrate_on_raw=args.calibrate_on_raw,
-                precomputed_logits_dir=args.precomputed_logits_dir,
-                use_rsa_decay=args.use_rsa_decay,
-                rsa_decay_mode=args.rsa_decay_mode,
-                pdb_dir=args.pdb_dir,
-                use_plddt_decay=args.use_plddt_decay,
-                plddt_decay_mode=args.plddt_decay_mode,
-                task_type=args.task_type,
-                disable_adaptive_ccd=getattr(args, "disable_adaptive_ccd", False),
-                baseline_forward_fn=baseline_fwd_fn,
-                aln_count_cache_dir=args.aln_count_cache_dir,
-                native_scorer_fn=native_scorer,
-                skip_mutant_scoring=getattr(args, "skip_mutant_scoring", False),
-            )
-
-            has_dms = has_experimental_dms(mutant_df)
-            compare_spearman = has_dms and not getattr(
-                args, "no_print_compare_spearman", False
-            )
-            raw_corr = float("nan")
-            if compare_spearman:
-                if raw_col not in mutant_df.columns:
-                    raw_kwargs = dict(score_kwargs)
-                    raw_kwargs.update(
-                        alpha=0.0,
-                        scoring_mode="log_odds",
-                        background_weight=0.0,
-                        use_rsa_decay=False,
-                        use_plddt_decay=False,
-                        calibrate_on_raw=False,
-                        aa_seq_aln_file=None,
-                        struc_seq_aln_file=None,
-                        quiet=True,
-                        logits_cache_path=raw_logits_cache_path,
-                    )
-                    raw_scores = score_protein(**raw_kwargs)
-                    mutant_df[raw_col] = raw_scores
-                raw_corr = finite_spearman(
-                    mutant_df, "DMS_score", raw_col, logger, protein_name, raw_col
-                )
-
-            need_forward = venusrem2_col not in mutant_df.columns or (
-                getattr(args, "write_logits_cache", False)
-                and venusrem2_logits_cache_path
-                and not os.path.exists(venusrem2_logits_cache_path)
-            )
-            if need_forward:
-                try:
-                    scores = score_protein(
-                        **score_kwargs,
-                        alpha=args.alpha,
-                        aa_seq_aln_file=aa_seq_aln_file,
-                        struc_seq_aln_file=struc_seq_aln_file,
-                        quiet=False,
-                        logits_cache_path=venusrem2_logits_cache_path,
-                    )
-                except (MutantParseError, FileNotFoundError, ValueError) as exc:
-                    raise SystemExit(f"{protein_name}: {exc}") from exc
-                mutant_df[venusrem2_col] = scores
-
-            if has_dms:
-                corr = finite_spearman(
-                    mutant_df, "DMS_score", venusrem2_col, logger, protein_name, venusrem2_col
-                )
-            else:
-                corr = float("nan")
-            corrs.append(corr)
-            raw_corrs.append(raw_corr if compare_spearman else float("nan"))
-            if compare_spearman:
-                if not compare_table_printed:
-                    logger.info("Spearman: raw backbone vs vrh  (Δ = vrh − raw)")
-                    print_compare_table_header(
-                        logger, include_venus=False,
-                        raw_label="raw", current_label="vrh",
-                    )
-                    compare_table_printed = True
-                print_compare_table_row(
-                    logger=logger, protein_name=protein_name,
-                    raw_corr=raw_corr, venusrem2_corr=corr, venus_corr=None,
-                )
-                delta = corr - raw_corr if np.isfinite(corr) and np.isfinite(raw_corr) else float("nan")
-                logger.success(
-                    f"Spearman raw={raw_corr:.4f}  vrh={corr:.4f}  Δ={delta:+.4f}",
-                    protein=protein_name,
-                )
-            elif has_dms:
-                logger.success(f"{model_out_name} Spearman={corr:.4f}", protein=protein_name)
-            else:
-                logger.success(
-                    f"Wrote {len(mutant_df)} mutant scores (no experimental DMS; Spearman skipped)",
-                    protein=protein_name,
-                )
-            score_path = f"{args.out_scores_dir}/scores/{protein_name}.csv"
-            mutant_df.to_csv(score_path, index=False)
-            if idx == 0:
-                preview_cols = [c for c in (raw_col, venusrem2_col) if c in mutant_df.columns]
-                print_score_preview(
-                    logger,
-                    mutant_df,
-                    preview_cols or venusrem2_col,
-                    protein_name,
-                    n=5,
-                    path=score_path,
-                )
-                if len(protein_names) > 1:
-                    logger.info(
-                        f"Remaining {len(protein_names) - 1} assays write the same columns "
-                        f"under {args.out_scores_dir}/scores/"
-                    )
-
-        if compare_table_printed:
-            logger.info("+" + "-" * 42 + "+" + "-" * 11 + "+" + "-" * 11 + "+" + "-" * 10 + "+")
-        mean_corr = pd.Series(corrs, dtype="float64").mean(skipna=True)
-        mean_raw = pd.Series(raw_corrs, dtype="float64").mean(skipna=True)
-        if np.isfinite(mean_raw):
-            mean_delta = mean_corr - mean_raw if np.isfinite(mean_corr) else float("nan")
-            logger.section(
-                f"average Spearman  raw={mean_raw:.4f}  vrh={mean_corr:.4f}  Δ={mean_delta:+.4f}"
-            )
-        elif np.isfinite(mean_corr):
-            logger.section(f"{model_out_name} average Spearman: {mean_corr:.4f}")
+        compare_table_printed = compare_state["printed"]
+        if args.model_out_name:
+            model_out_name = args.model_out_name[model_idx]
         else:
-            logger.section("Scores written (no experimental DMS; Spearman skipped)")
-        if any(np.isfinite(v) for v in corrs):
-            summary_df_path = f"{args.out_scores_dir}/summary_performance.csv"
-            payload = {"protein": protein_names, model_out_name: corrs}
-            if any(np.isfinite(v) for v in raw_corrs):
-                payload[f"{model_out_name}__raw"] = raw_corrs
-            new_rows = pd.DataFrame(payload)
-            if os.path.exists(summary_df_path):
-                summary_df = pd.read_csv(summary_df_path).set_index("protein")
-                incoming = new_rows.set_index("protein")
-                for name, row in incoming.iterrows():
-                    summary_df.loc[name, model_out_name] = row[model_out_name]
-                summary_df = summary_df.reset_index()
-            else:
-                summary_df = new_rows
-            summary_df.to_csv(summary_df_path, index=False)
+            model_out_name = model_name.split("/")[-1]
+        write_model_summary(
+            args,
+            logger,
+            protein_names,
+            model_out_name,
+            corrs,
+            raw_corrs,
+            compare_table_printed,
+        )
 
     if official:
         ens_col = OFFICIAL_SYSTEM_NAME

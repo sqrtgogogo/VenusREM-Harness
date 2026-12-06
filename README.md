@@ -261,6 +261,17 @@ vrh --model prosst-4096 --base_dir data/proteingym_v1 \
     --struc_seq_dir data/proteingym_v1/struc_seq
 ```
 
+**CPU scoring** (`--score_workers`, or `VRH_SCORE_WORKERS`). After logits are cached, the with-VRH pass does not run the backbone. For each assay it loads the raw logits, mixes in the MSA count matrix, and applies CCD plus RSA/pLDDT decay. That work is CPU-only and independent across the 217 ProteinGym assays. `--score_workers` (default `min(cpu_count, 16)`; `0` or `1` = sequential) spreads it over processes. A VenusREM2 run gives each worker every requested K for its protein, so the K-independent MSA count matrix (20 amino acids) is built or loaded once and reused. With cached logits, with-VRH scoring and the offline z-mean re-ensemble are GPU-free and scale near-linearly across CPU cores, bounded by the single heaviest assay and by disk I/O.
+
+```bash
+vrh --model venusrem2 --base_dir data/proteingym_v1 \
+    --logits_cache_dir cache/venusrem2 --reuse_logits_cache \
+    --score_workers 16 \
+    --out_scores_dir result/venusrem2_vrh
+```
+
+Parallel and sequential runs write the same score files. If logits still have to be computed, scoring stays in the parent process. If CUDA is already initialized, CPU reuse uses `spawn` instead of `fork` (the structure-token build always spawns, for the same CUDA-context reason). Experimental DMS scores also request a raw-backbone column; cache that tensor too, or pass `--no_print_compare_spearman`, or the run stays sequential.
+
 ## Models
 
 `vrh --list-models` lists backbones. ESM-2 650M is ~2.5 GB on first download.
@@ -286,7 +297,7 @@ vrh --model prosst-4096 --base_dir data/proteingym_v1 \
 | `rita`, `rita-s`, `rita-m`, `rita-l` | RITA (default XL) | FASTA |
 | `auto` | any Hugging Face masked LM | `--model_id` |
 
-ProSST scores structure tokens, not a raw PDB. Missing tokens are built from `pdbs/` on CPU (`--struc_build_workers`, default `min(cpu_count, 16)`; `VRH_STRUC_BUILD_WORKERS=1` or `--struc_build_workers 1` is the sequential build). Parallel and sequential builds write the same tokens. Inverse-folding and causal LMs cannot use `--scoring_strategy masked-marginals`.
+ProSST scores structure tokens, not a raw PDB. Missing tokens are built from `pdbs/` on CPU (`--struc_build_workers`, default `min(cpu_count, 16)`; `VRH_STRUC_BUILD_WORKERS=1` or `--struc_build_workers 1` is the sequential build). Parallel and sequential builds write the same tokens. With cached logits, `--score_workers` (default `min(cpu_count, 16)`; `VRH_SCORE_WORKERS=0` or `1` is the sequential scoring loop) runs the with-VRH head across assays on CPU. Inverse-folding and causal LMs cannot use `--scoring_strategy masked-marginals`.
 
 | Flag | Default |
 |------|---------|
@@ -300,6 +311,7 @@ ProSST scores structure tokens, not a raw PDB. Missing tokens are built from `pd
 | `--task_type` | `default` |
 | `--out_scores_dir` | `result` |
 | `--struc_build_workers` | `min(cpu_count, 16)` (`1` = sequential; env `VRH_STRUC_BUILD_WORKERS`) |
+| `--score_workers` | `min(cpu_count, 16)` (`0` or `1` = sequential; env `VRH_SCORE_WORKERS`) |
 | `--subgraph_cache_dir` | unset (env `VRH_SUBGRAPH_CACHE_DIR`) |
 | `--logits_cache_stage` | `raw` |
 | `--no_auto_download` | off (download if missing) |

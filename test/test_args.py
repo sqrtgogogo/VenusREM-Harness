@@ -193,6 +193,27 @@ def test_help_mentions_struc_build_workers():
     assert "VRH_STRUC_BUILD_WORKERS" in help_text
 
 
+def test_score_workers_flag():
+    args = _parse("--model", "esm2", "--fasta", "prot.fasta", "--score_workers", "4")
+    assert args.score_workers == 4
+    args = _parse("--model", "esm2", "--fasta", "prot.fasta", "--score_workers", "0")
+    assert args.score_workers == 0
+    args = _parse("--model", "esm2", "--fasta", "prot.fasta")
+    assert args.score_workers is None
+
+
+def test_score_workers_rejects_negative():
+    with pytest.raises(SystemExit, match="score_workers"):
+        _parse("--model", "esm2", "--fasta", "prot.fasta", "--score_workers", "-1")
+
+
+def test_help_mentions_score_workers():
+    help_text = create_parser().format_help()
+    assert "--score_workers" in help_text
+    assert "VRH_SCORE_WORKERS" in help_text
+    assert "--struc_build_workers" in help_text
+
+
 def test_needed_structure_vocab_sizes():
     from vrh.baseline.prosst.structure_tokens import needed_structure_vocab_sizes
 
